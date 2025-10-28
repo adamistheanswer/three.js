@@ -1408,8 +1408,11 @@ class OrbitControls extends Controls {
 
 		const pointerId = ( event.pointerId === this._pointers[ 0 ] ) ? this._pointers[ 1 ] : this._pointers[ 0 ];
 
-		return this._pointerPositions[ pointerId ];
+		const position = this._pointerPositions[ pointerId ];
 
+		if ( position !== undefined ) return position;
+
+		return new Vector2( event.pageX, event.pageY );
 	}
 
 	//
