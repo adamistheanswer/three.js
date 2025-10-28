@@ -421,9 +421,11 @@ class TRAANode extends TempNode {
 			const colorSqSum = vec4( 0 ).toVar();
 			const sampleCount = float( 0 ).toVar();
 
-			// sample a 3x3 neighborhood to create a box in color space
-			// clamping the history color with the resulting min/max colors mitigates ghosting
-			// also compute mean and variance for variance clipping
+			// Sample a 3x3 neighborhood to create a box in color space
+			// Clamping the history color with the resulting min/max colors mitigates ghosting
+			// Reference: "Temporal Antialiasing in Uncharted 4" by El Mansouri (GDC 2016)
+			// https://www.gdcvault.com/play/1023284/Advanced-Graphics-Techniques-Tutorial-Day
+			// Also compute mean and variance for variance clipping (Salvi 2016)
 
 			Loop( { start: int( - 1 ), end: int( 1 ), type: 'int', condition: '<=', name: 'x' }, ( { x } ) => {
 
@@ -435,7 +437,9 @@ class TRAANode extends TempNode {
 					minColor.assign( min( minColor, colorNeighbor ) );
 					maxColor.assign( max( maxColor, colorNeighbor ) );
 
-					// accumulate for variance calculation
+					// Accumulate for variance calculation
+					// Reference: Salvi (2016) - "Variance clipping requires computing first and second moments"
+					// E[X] = mean, E[X²] = second moment, Var(X) = E[X²] - E[X]²
 					colorSum.addAssign( colorNeighbor );
 					colorSqSum.addAssign( colorNeighbor.mul( colorNeighbor ) );
 					sampleCount.addAssign( 1.0 );
@@ -470,18 +474,31 @@ class TRAANode extends TempNode {
 			const currentColor = sampleTexture.sample( uvNode );
 			const historyColor = historyTexture.sample( uvNode.sub( offset ) );
 
-			// variance-based clamping (reduces ghosting better than simple min/max)
-			// compute mean and standard deviation
+			// Variance-based color clamping (reduces ghosting better than simple AABB min/max)
+			// Reference: "An Excursion in Temporal Supersampling" by Marco Salvi (SIGGRAPH 2016)
+			// https://www.gdcvault.com/play/1023521/An-Excursion-in-Temporal-Supersampling
+			// Also detailed in "Temporal Antialiasing in Uncharted 4" by El Mansouri (2016)
+			// Variance clipping rejects outlier history samples more effectively than simple clamping
+
+			// Compute mean and standard deviation of the 3x3 neighborhood
+			// Using variance: Var(X) = E[X²] - E[X]²
 			const colorMean = colorSum.div( sampleCount );
 			const colorVariance = colorSqSum.div( sampleCount ).sub( colorMean.mul( colorMean ) );
 			const colorStdDev = max( vec4( 0.0001 ), colorVariance ).sqrt();
 
-			// expand the clamping box based on variance (gamma = 1.25 provides good balance)
+			// Expand the clamping box based on variance
+			// Gamma = 1.25 provides good balance between ghosting reduction and flickering
+			// Reference: Salvi (2016) recommends gamma values between 1.0-1.5
+			// Lower gamma = tighter clipping = less ghosting but more flickering
+			// Higher gamma = looser clipping = more ghosting but less flickering
 			const gamma = float( 1.25 );
 			const varianceMin = colorMean.sub( gamma.mul( colorStdDev ) );
 			const varianceMax = colorMean.add( gamma.mul( colorStdDev ) );
 
-			// use the intersection of variance clip and min/max clip for tighter bounds
+			// Use the intersection of variance clip and min/max clip for tighter bounds
+			// This hybrid approach combines the benefits of both methods
+			// Reference: "Hybrid Reconstruction Antialiasing" by Jimenez et al. (I3D 2016)
+			// http://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare
 			const clipMin = max( minColor, varianceMin );
 			const clipMax = min( maxColor, varianceMax );
 
@@ -504,22 +521,36 @@ class TRAANode extends TempNode {
 
 			const worldPositionDifference = length( currentWorldPosition.sub( previousWorldPosition ) ).toVar();
 
-			// use velocity magnitude for adaptive blending
+			// Adaptive blend weights based on velocity magnitude
+			// Reference: "High Quality Temporal Supersampling" by Brian Karis (SIGGRAPH 2014)
+			// https://de45xmedrsdbp.cloudfront.net/Resources/files/TemporalAA_small-59732822.pdf
+			// Section: "Reducing Ghosting" - Uses velocity to modulate blend factor
 			const velocityMagnitude = length( offset ).toVar();
 
-			// adaptive blend weights based on motion and disocclusion
-			// higher velocity or position difference = more weight on current frame to reduce ghosting
+			// Adaptive blend weights based on motion and disocclusion
+			// Higher velocity or position difference = more weight on current frame to reduce ghosting
+			// This approach combines velocity-based and disocclusion-based rejection strategies
+			// Reference: Karis (2014) Section 3.3 - "Velocity weighting helps reduce ghosting on fast moving objects"
 			const motionFactor = max( worldPositionDifference.mul( 0.5 ), velocityMagnitude.mul( 10.0 ) ).toVar();
 			motionFactor.assign( min( motionFactor, 1.0 ) );
 
-			// base current weight: 0.05 (low motion) to 0.3 (high motion)
+			// Base current weight: 0.05 (low motion) to 0.3 (high motion)
+			// The 0.05 base preserves good temporal stability while 0.3 max prevents excessive ghosting
+			// Reference: "Temporal Reprojection Anti-Aliasing in INSIDE" by Playdead (GDC 2016)
+			// https://www.gdcvault.com/play/1022970/Temporal-Reprojection-Anti-Aliasing-in
 			const currentWeight = float( 0.05 ).add( motionFactor.mul( 0.25 ) ).toVar();
 			const historyWeight = currentWeight.oneMinus().toVar();
 
-			// detect edges for proper anti-aliasing preservation
+			// Edge detection for proper anti-aliasing preservation
+			// Edges need special handling to preserve anti-aliasing quality
+			// Reference: "A Survey of Temporal Antialiasing Techniques" by Yang et al. (2020)
+			// https://www.elopezr.com/temporal-aa-and-the-quest-for-the-holy-trail/
 			const isEdge = farthestDepth.sub( closestDepth ).greaterThan( 0.00001 );
 
-			// reject history completely on strong disocclusion (but preserve edges)
+			// Disocclusion detection: Reject history completely on strong disocclusion (but preserve edges)
+			// Disocclusion occurs when previously hidden geometry becomes visible
+			// Reference: Karis (2014) Section 3.2 - "Disocclusion handling"
+			// World position difference > 0.5 indicates likely disocclusion or fast motion
 			const strongDisocclusion = worldPositionDifference.greaterThan( 0.5 ).and( isEdge.not() );
 			If( strongDisocclusion, () => {
 

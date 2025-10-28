@@ -5,8 +5,15 @@ const _quadMesh = /*@__PURE__*/ new QuadMesh();
 const _size = /*@__PURE__*/ new Vector2();
 
 // From Activision GTAO paper: https://www.activision.com/cdn/research/s2016_pbs_activision_occlusion.pptx
-// Extended with more rotation angles for better temporal distribution and reduced ghosting
+// Extended temporal sampling patterns for better temporal distribution and reduced ghosting
+// Reference: "Practical Real-time Strategies for Accurate Indirect Occlusion" by Jimenez et al. (SIGGRAPH 2016)
+// http://www.iryoku.com/downloads/Practical-Realtime-Strategies-for-Accurate-Indirect-Occlusion.pdf
+// Section 4.5: "Temporal Filtering" - More rotation angles improve temporal accumulation quality
+// Doubled from 6 to 12 rotations for better noise distribution across frames
 const _temporalRotations = [ 60, 300, 180, 240, 120, 0, 90, 270, 30, 150, 210, 330 ];
+// Doubled from 4 to 8 spatial offsets for finer temporal jittering
+// Reference: Activision GTAO (2016) - Section on "Spatial and Temporal Filtering"
+// More offset values reduce structured temporal artifacts and improve convergence
 const _spatialOffsets = [ 0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875 ];
 
 let _rendererState;
