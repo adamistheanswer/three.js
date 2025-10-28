@@ -1,5 +1,5 @@
 import { HalfFloatType, Vector2, RenderTarget, RendererUtils, QuadMesh, NodeMaterial, TempNode, NodeUpdateType, Matrix4, DepthTexture } from 'three/webgpu';
-import { add, float, If, Loop, int, Fn, min, max, clamp, nodeObject, texture, uniform, uv, vec2, vec4, luminance, convertToTexture, passTexture, velocity, getViewPosition, length } from 'three/tsl';
+import { add, float, If, Loop, int, Fn, min, max, clamp, nodeObject, texture, uniform, uv, vec2, vec4, luminance, convertToTexture, passTexture, velocity, getViewPosition, length, sqrt } from 'three/tsl';
 
 const _quadMesh = /*@__PURE__*/ new QuadMesh();
 const _size = /*@__PURE__*/ new Vector2();
@@ -417,9 +417,13 @@ class TRAANode extends TempNode {
 			const closestDepth = float( 1 ).toVar();
 			const farthestDepth = float( 0 ).toVar();
 			const closestDepthPixelPosition = vec2( 0 ).toVar();
+			const colorSum = vec4( 0 ).toVar();
+			const colorSqSum = vec4( 0 ).toVar();
+			const sampleCount = float( 0 ).toVar();
 
 			// sample a 3x3 neighborhood to create a box in color space
 			// clamping the history color with the resulting min/max colors mitigates ghosting
+			// also compute mean and variance for variance clipping
 
 			Loop( { start: int( - 1 ), end: int( 1 ), type: 'int', condition: '<=', name: 'x' }, ( { x } ) => {
 
@@ -430,6 +434,11 @@ class TRAANode extends TempNode {
 
 					minColor.assign( min( minColor, colorNeighbor ) );
 					maxColor.assign( max( maxColor, colorNeighbor ) );
+
+					// accumulate for variance calculation
+					colorSum.addAssign( colorNeighbor );
+					colorSqSum.addAssign( colorNeighbor.mul( colorNeighbor ) );
+					sampleCount.addAssign( 1.0 );
 
 					const currentDepth = depthTexture.sample( uvNeighbor ).r.toVar();
 
@@ -461,9 +470,22 @@ class TRAANode extends TempNode {
 			const currentColor = sampleTexture.sample( uvNode );
 			const historyColor = historyTexture.sample( uvNode.sub( offset ) );
 
-			// clamping
+			// variance-based clamping (reduces ghosting better than simple min/max)
+			// compute mean and standard deviation
+			const colorMean = colorSum.div( sampleCount );
+			const colorVariance = colorSqSum.div( sampleCount ).sub( colorMean.mul( colorMean ) );
+			const colorStdDev = max( vec4( 0.0001 ), colorVariance ).sqrt();
 
-			const clampedHistoryColor = clamp( historyColor, minColor, maxColor );
+			// expand the clamping box based on variance (gamma = 1.25 provides good balance)
+			const gamma = float( 1.25 );
+			const varianceMin = colorMean.sub( gamma.mul( colorStdDev ) );
+			const varianceMax = colorMean.add( gamma.mul( colorStdDev ) );
+
+			// use the intersection of variance clip and min/max clip for tighter bounds
+			const clipMin = max( minColor, varianceMin );
+			const clipMax = min( maxColor, varianceMax );
+
+			const clampedHistoryColor = clamp( historyColor, clipMin, clipMax );
 
 			// calculate current frame world position
 
@@ -481,15 +503,25 @@ class TRAANode extends TempNode {
 			// calculate difference in world positions
 
 			const worldPositionDifference = length( currentWorldPosition.sub( previousWorldPosition ) ).toVar();
-			worldPositionDifference.assign( min( max( worldPositionDifference.sub( 1.0 ), 0.0 ), 1.0 ) );
 
-			const currentWeight = float( 0.05 ).toVar();
+			// use velocity magnitude for adaptive blending
+			const velocityMagnitude = length( offset ).toVar();
+
+			// adaptive blend weights based on motion and disocclusion
+			// higher velocity or position difference = more weight on current frame to reduce ghosting
+			const motionFactor = max( worldPositionDifference.mul( 0.5 ), velocityMagnitude.mul( 10.0 ) ).toVar();
+			motionFactor.assign( min( motionFactor, 1.0 ) );
+
+			// base current weight: 0.05 (low motion) to 0.3 (high motion)
+			const currentWeight = float( 0.05 ).add( motionFactor.mul( 0.25 ) ).toVar();
 			const historyWeight = currentWeight.oneMinus().toVar();
 
-			// zero out history weight if world positions are different (indicating motion) except on edges
+			// detect edges for proper anti-aliasing preservation
+			const isEdge = farthestDepth.sub( closestDepth ).greaterThan( 0.00001 );
 
-			const rejectPixel = worldPositionDifference.greaterThan( 0.01 ).and( farthestDepth.sub( closestDepth ).lessThan( 0.0001 ) );
-			If( rejectPixel, () => {
+			// reject history completely on strong disocclusion (but preserve edges)
+			const strongDisocclusion = worldPositionDifference.greaterThan( 0.5 ).and( isEdge.not() );
+			If( strongDisocclusion, () => {
 
 				currentWeight.assign( 1.0 );
 				historyWeight.assign( 0.0 );
